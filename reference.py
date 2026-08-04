@@ -56,6 +56,13 @@ def degrees(edge_index, n):
 
 
 def sheaf_layer(X, edge_index, rev, deg, W_phi, W1, W2, eps, gamma, T=8):
+    """
+    # X (n, d, f) float32 or float64
+    # edge_index (2, M) int32, symmetric, sorted by row, no self loops
+    # rev (M,) int64, index of the reverse edge
+    # deg (n,) float32, regardless of the working dtype
+    # returns (n, d, f) same dtype and device as X
+    """
     n, d, f = X.shape
     row, col = edge_index
 

@@ -1,4 +1,5 @@
 Claude.md
-_pycache_
+__pycache__/
 
 *.nsys-rep
+*.ncu-rep

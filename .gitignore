@@ -3,3 +3,7 @@ __pycache__/
 
 *.nsys-rep
 *.ncu-rep
+
+
+neural-sheaf-diffusion/
+nsight_profiling.md

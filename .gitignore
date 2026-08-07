@@ -1,4 +1,4 @@
-Claude.md
+CLAUDE.md
 __pycache__/
 
 *.nsys-rep
@@ -6,4 +6,5 @@ __pycache__/
 
 
 neural-sheaf-diffusion/
-nsight_profiling.md
+guidance*.md
+explanation*.md

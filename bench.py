@@ -32,6 +32,8 @@ FWD_TOL = {torch.float64: (1e-10, 1e-11), torch.float32: (2e-4, 2e-5)}
 GRAD_TOL = (1e-8, 1e-10)
 
 
+# SETUP, not a check. Builds a graph + params + X. Everything here is
+# preprocessing that runs outside any timed region.
 def build(name, d, f, device, dtype, seed=0):
     cfg = GRAPHS[name]
     ei = ref.powerlaw_graph(cfg['n'], cfg['avg_deg'], seed=seed).to(device)
@@ -43,6 +45,8 @@ def build(name, d, f, device, dtype, seed=0):
     return X, ei, rev, deg, params
 
 
+# CHECKS MY KERNEL, both directions. Type/shape/dtype/device/finiteness of one
+# tensor. Applied to the forward output and to every gradient.
 def check_contract(got, want, label):
     if not isinstance(got, torch.Tensor):
         raise AssertionError(f"{label}: expected a tensor, got {type(got).__name__}")
@@ -54,12 +58,17 @@ def check_contract(got, want, label):
         raise AssertionError(f"{label}: output contains non-finite values")
 
 
+# CHECKS MY KERNEL, forward. No input may be written in place. All 9 inputs are
+# snapshotted before the call and compared bitwise after.
 def check_unchanged(tensors, snapshots):
     for name, t, s in zip(INPUT_NAMES, tensors, snapshots):
         if not torch.equal(t, s):
             raise AssertionError(f"input {name} was modified in place")
 
 
+# CHECKS MY KERNEL, both directions. The shared numeric comparator: contract
+# first, then isclose in fp64. Used by correctness, gradcheck, and the post-timing
+# recheck.
 def compare(got, want, label, rtol, atol):
     check_contract(got, want, label)
     err = (got.to(torch.float64) - want.to(torch.float64)).abs().max().item()
@@ -70,6 +79,9 @@ def compare(got, want, label, rtol, atol):
         raise AssertionError(f"{label}: outputs differ beyond rtol={rtol}, atol={atol}")
 
 
+# CHECKS MY KERNEL, FORWARD ONLY. The main numeric gate: 5 cases on G0, my output
+# vs the reference. Covers T=1 and T=8, fp64 and fp32, and (d,f) of (4,32)/(3,8)/
+# (8,16) so shapes cannot be hardcoded. Also runs the in-place check per case.
 def correctness(fn, device):
     cases = [
         (4, 32, torch.float64, 1, 0),
@@ -90,6 +102,9 @@ def correctness(fn, device):
         compare(got, want, label, rtol, atol)
 
 
+# BACKWARD helper, not a check itself. Runs one forward then autograd.grad w.r.t.
+# X and all 5 params. allow_unused=True, so a missing grad comes back as None
+# rather than raising here; the callers treat None as a failure.
 def grads_of(fn, X, ei, rev, deg, params, seed_grad, T):
     X = X.detach().clone().requires_grad_(True)
     params = [p.detach().clone().requires_grad_(True) for p in params]
@@ -97,6 +112,9 @@ def grads_of(fn, X, ei, rev, deg, params, seed_grad, T):
     return torch.autograd.grad(out, [X] + params, seed_grad, allow_unused=True)
 
 
+# CHECKS MY KERNEL, BACKWARD. All 6 gradients (dX, dW_phi, dW1, dW2, deps,
+# dgamma) vs the reference's autograd, on G0 in fp64 at rtol 1e-8. A None
+# gradient is a hard failure.
 def gradcheck(fn, d, f, device):
     X, ei, rev, deg, params = build('G0', d, f, device, torch.float64, seed=23)
     g = torch.Generator(device='cpu').manual_seed(24)
@@ -113,6 +131,9 @@ def gradcheck(fn, d, f, device):
         compare(b, a, name, rtol, atol)
 
 
+# CHECKS MY KERNEL, FORWARD. Two runs, bitwise identical via torch.equal, not
+# isclose. Second run gets cloned inputs so an identity-keyed cache cannot fake
+# it. This is what rules out atomic scatter. Called twice: G0, then the big graph.
 def determinism(fn, X, ei, rev, deg, params, label):
     y1 = fn(X, ei, rev, deg, *params, T=T_BENCH)
     # cloned inputs, so a cache keyed on tensor identity cannot echo the first run
@@ -126,6 +147,9 @@ def determinism(fn, X, ei, rev, deg, params, label):
             f"run-to-run deterministic; unordered atomic accumulation is not.")
 
 
+# CHECKS MY KERNEL, BACKWARD. Same bitwise rule as determinism(), applied to all
+# 6 gradients. So the backward reduction must be deterministic too, not just the
+# forward one.
 def backward_determinism(fn, d, f, device):
     X, ei, rev, deg, params = build('G0', d, f, device, torch.float32, seed=41)
     g = torch.Generator(device='cpu').manual_seed(42)
@@ -143,6 +167,8 @@ def backward_determinism(fn, d, f, device):
                 f"atomic scatter in the backward as well.")
 
 
+# ANTI-CACHE, not a check. Drifts X before every call, warmup included, so a
+# memoized result goes stale.
 def perturb_(X):
     """Drift X in place before every timed call, so a cached output cannot stand
     in for computation."""
@@ -150,6 +176,8 @@ def perturb_(X):
         X.view(-1)[:min(4096, X.numel())].add_(1e-3)
 
 
+# CHECKS MY KERNEL, FORWARD. Re-verifies correctness AFTER the timed loop, on the
+# drifted X. Means the timed path and the checked path must be the same code.
 def check_timed_output(fn, X, ei, rev, deg, params, T):
     """One extra call after the timed loop, checked against the reference on the
     current values."""
@@ -163,6 +191,9 @@ def check_timed_output(fn, X, ei, rev, deg, params, T):
     compare(got, want, 'timed-path output', rtol, atol)
 
 
+# TIMING, not a check. 20 warmup iterations then `iters` timed ones, one
+# cuda.synchronize around the whole loop rather than per call. Used for both my
+# kernel and the reference, so the two numbers are comparable.
 def timeit(fn, args, iters, warmup=20, perturb=None):
     sync = torch.cuda.synchronize if torch.cuda.is_available() else lambda: None
     for _ in range(warmup):
@@ -192,9 +223,14 @@ def main():
     a = p.parse_args()
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    # `fn` is my kernel. --impl reference makes it the reference instead, which
+    # turns off every check below (you cannot fail against yourself).
     fn = ref.sheaf_layer if a.impl == 'reference' else \
         getattr(importlib.import_module(a.impl), 'sheaf_layer')
 
+    # BLOCK 1: all correctness, on G0 only. Forward numerics, then backward
+    # gradients, then forward determinism, then backward determinism.
+    # --skip-checks skips this block, but NOT the caps/gates further down.
     if not a.skip_checks and a.impl != 'reference':
         print("correctness")
         correctness(fn, device)
@@ -206,12 +242,18 @@ def main():
         print("backward determinism")
         backward_determinism(fn, a.d, a.f, device)
 
+    # BLOCK 2: build the real benchmark graph (G1/G2/G3), fp32. Everything from
+    # here on runs at scale.
     X, ei, rev, deg, params = build(a.graph, a.d, a.f, device, torch.float32)
     n, M = X.shape[0], ei.shape[1]
 
+    # Forward determinism again, at scale. G0 may be small enough to hide a
+    # nondeterministic reduction that only shows up with real degree skew.
     if not a.skip_checks and a.impl != 'reference':
         determinism(fn, X, ei, rev, deg, params, f"{a.graph} fp32")
 
+    # BLOCK 3: pick what gets timed. --backward times forward+backward together
+    # as one unit; otherwise forward alone.
     g = torch.randn_like(X)
     if a.backward:
         X = X.requires_grad_(True)
@@ -228,6 +270,8 @@ def main():
     def perturb():
         perturb_(X)
 
+    # BLOCK 4: the timed run. Peak memory is measured across this loop, so it
+    # captures my kernel's real steady-state working set.
     if device == 'cuda':
         torch.cuda.reset_peak_memory_stats()
     dt = timeit(target, (X, ei, rev, deg, *params), a.iters, perturb=perturb)
@@ -242,8 +286,12 @@ def main():
     print(f"  peak mem         {peak:9.2f} GiB")
     print(f"  static tensors   {static / 2**30:9.3f} GiB")
 
+    # BLOCK 5: the gates. They only arm in the exact gate config. Off-config runs
+    # (-d 8, --graph G0, --T 4) print numbers and assert nothing, which is useful
+    # for iterating and easy to fool yourself with.
     enforce = (device == 'cuda' and a.impl != 'reference' and a.graph in CAPS
                and a.d == 4 and a.f == 32 and a.T == T_BENCH)
+    # GATE A, memory. Peak allocated vs the per-graph cap, fwd or fwd+bwd column.
     if enforce:
         cap = CAPS[a.graph][1 if a.backward else 0]
         ok = peak <= cap
@@ -253,10 +301,14 @@ def main():
                 f"peak allocation {peak:.2f} GiB exceeds the {cap:.2f} GiB cap for "
                 f"{a.graph} {'fwd+bwd' if a.backward else 'fwd'}")
 
+    # GATE B, speed. G1 only for fwd+bwd; G1 and G2 for fwd. G3 has a memory cap
+    # but no speed gate.
     gate_graphs = ('G1',) if a.backward else ('G1', 'G2')
     if enforce and a.graph in gate_graphs:
+        # forward re-check on the drifted X, run in both modes before timing
         perturb()
         check_timed_output(fn, X, ei, rev, deg, params, a.T)
+        # time the reference the same way, then require 3x fwd / 2x fwd+bwd
         if a.backward:
             Xr = X.detach().clone().requires_grad_(True)
             pr = [q.detach().clone().requires_grad_(True) for q in params]

@@ -36,12 +36,17 @@ def householder_product(theta, d):
     """Q = H_0 H_1 ... H_{d-2}, one Householder reflection per column of A."""
     E = theta.shape[0]
     assert theta.shape[1] == d * (d - 1) // 2
+    # E = M
 
     rows, cols = tril_index_pairs(d)
     rows, cols = rows.to(theta.device), cols.to(theta.device)
+    
+    # rows: (k,)
+    # cols: (k,)
 
     A = torch.eye(d, dtype=theta.dtype, device=theta.device).expand(E, d, d).clone()
     A[:, rows, cols] = theta
+    # A: (M, d, d)
 
     Q = torch.eye(d, dtype=theta.dtype, device=theta.device).expand(E, d, d).clone()
     for i in range(d - 2, -1, -1):
@@ -49,6 +54,11 @@ def householder_product(theta, d):
         vtv = (v * v).sum(dim=1, keepdim=True)
         vtQ = torch.einsum('ea,eab->eb', v, Q)
         Q = Q - 2.0 * torch.einsum('ea,eb->eab', v / vtv, vtQ)
+        
+        # Q: (M, d, d)
+        # v: (M, d)
+        # vtv: (M, 1)
+        # vtQ: (M, d)
     return Q
 
 
@@ -82,6 +92,9 @@ def sheaf_layer(X, edge_index, rev, deg, W_phi, W1, W2, eps, gamma, T=8):
     """
     n, d, f = X.shape
     row, col = edge_index
+    
+    # row: (M,)
+    # col: (M,)
 
     # step 1, dense mixing; also the once-per-layer degree coefficients
     with _nvtx('1_dense_mixing'):
@@ -94,23 +107,43 @@ def sheaf_layer(X, edge_index, rev, deg, W_phi, W1, W2, eps, gamma, T=8):
 
         Z = torch.einsum('ab,nbf->naf', W1, X)
         Z = torch.einsum('naf,fg->nag', Z, W2)
-
+        
+        # deg: (n,)
+        # s: (n,)
+        # ss: (M, 1, 1)
+        # c: (n, 1, 1)
+        
     # the transport maps are rebuilt from the current state at every step
     for _ in range(T):
         with _nvtx('2_edge_mlp'):
             z_flat = Z.reshape(n, d * f)
             theta = torch.tanh(torch.cat([z_flat[row], z_flat[col]], dim=1) @ W_phi.t())
-
+            
+            # z_flat: (n, d * f)
+            # z_flat[row]: (M, d * f)
+            # z_flat[col]: (M, d * f)
+            # torch.cat([z_flat[row], z_flat[col]], dim=1): (M, 2 * d * f)
+            # W_phi.t(): (2 * d * f, k)
+            # theta: (M, k)
+            
         with _nvtx('3_orthogonal_map'):
-            Q = householder_product(theta, d)
-
+            Q = householder_product(theta, d) 
+            # Q: (M, d, d)
+            
         with _nvtx('4_diffusion_operator'):
             B = torch.bmm(Q.transpose(1, 2), Q[rev]) * ss
+            
+            # B: (M, d, d)
+            # Q.transpose(1, 2):  (M, d, d)
+            # Q[rev]: (M, d, d)
+            # torch.bmm(...): (M, d, d)
 
             LZ = torch.zeros_like(Z)
             LZ.index_add_(0, row, -torch.bmm(B, Z[col]))
             LZ = LZ + c * Z
-
+            
+            # LZ: (n, d, f)
+            
         with _nvtx('5_euler_update'):
             Z = Z - alpha * LZ
 

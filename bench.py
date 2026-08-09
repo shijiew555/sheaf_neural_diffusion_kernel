@@ -236,21 +236,24 @@ def main():
         correctness(fn, device)
         print("gradients")
         gradcheck(fn, a.d, a.f, device)
-        # print("determinism")
-        # X0, ei0, rev0, deg0, p0 = build('G0', a.d, a.f, device, torch.float32, seed=31)
-        # determinism(fn, X0, ei0, rev0, deg0, p0, 'G0 fp32')
-        # print("backward determinism")
-        # backward_determinism(fn, a.d, a.f, device)
+        print("determinism")
+        X0, ei0, rev0, deg0, p0 = build('G0', a.d, a.f, device, torch.float32, seed=31)
+        determinism(fn, X0, ei0, rev0, deg0, p0, 'G0 fp32')
+        print("backward determinism")
+        backward_determinism(fn, a.d, a.f, device)
 
     # BLOCK 2: build the real benchmark graph (G1/G2/G3), fp32. Everything from
     # here on runs at scale.
     X, ei, rev, deg, params = build(a.graph, a.d, a.f, device, torch.float32)
     n, M = X.shape[0], ei.shape[1]
+    
+    print("degree skewness: ", torch.histc(deg, 4, 0, 2000).int().tolist(), deg.numel())
+    
 
     # Forward determinism again, at scale. G0 may be small enough to hide a
     # nondeterministic reduction that only shows up with real degree skew.
-    # if not a.skip_checks and a.impl != 'reference':
-    #     determinism(fn, X, ei, rev, deg, params, f"{a.graph} fp32")
+    if not a.skip_checks and a.impl != 'reference':
+        determinism(fn, X, ei, rev, deg, params, f"{a.graph} fp32")
 
     # BLOCK 3: pick what gets timed. --backward times forward+backward together
     # as one unit; otherwise forward alone.

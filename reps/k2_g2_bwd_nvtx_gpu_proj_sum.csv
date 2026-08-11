@@ -1,0 +1,2 @@
+Range,Style,Total Proj Time (ns),Total Range Time (ns),Range Instances,Proj Avg (ns),Proj Med (ns),Proj Min (ns),Proj Max (ns),Proj StdDev (ns),Total GPU Ops,Avg GPU Ops,Avg Range Lvl,Avg Num Child
+:fwd,PushPop,456972063,1899946,1,456972063.0,456972063.0,456972063,456972063,0.0,68,68.0,0.0,0.0

@@ -4,6 +4,7 @@ I built the submission in three kernels iteratively:
 - Kernel 1 fuses the per-step pipeline of the forward pass into one CUDA kernel.
 - Kernel 2 keeps kernel 1's forward and adds a fused, bitwise-deterministic backward pass; it is the complete submission.
 - Kernel 3 is an optimized forward-only kernel.
+- Kernel 4 (section 8) is a design against the kernel 3 profile, written down but not built.
 
 Each section below follows the same pattern.
 I profiled the previous kernel, designed against what the profile showed, predicted the effect, and then measured it.
@@ -101,7 +102,7 @@ For each feature the task names, a measurement or the arithmetic that ruled it o
 | feature | verdict | reason |
 |---|---|---|
 | WGMMA | not used | The per-edge products are 4x4 by 4x32; the smallest warpgroup tile is 64 rows, so 60 of 64 rows would be padding. The fp64 gradient tolerance also rules out reduced-precision inputs, and only 5.6% of my kernels' thread instructions are floating-point math in the first place. |
-| TMA | not used | TMA moves rectangular tiles at descriptor-computable addresses. This kernel gathers 512-byte blocks at data-dependent addresses, already fully coalesced at one 128 B request per warp, and memory latency is only the third-ranked stall. |
+| TMA | not used in the shipped kernels | The gather is already fully coalesced at one 128 B request per warp, and memory latency is only the third-ranked stall, so TMA's copy overlap buys nothing here. Its real value for this kernel is eliminating per-thread address arithmetic, which is what the section 8 design uses it for. |
 | async copy pipeline | measured, no gain | I built the equivalent by hand in the backward: warps prefetch the next edge into a double buffer while others compute, cutting barriers from 5 to 3 per edge. G1 fwd+bwd was 338 ms before and 338 ms after; the kernel was issue bound, not latency bound. |
 | thread block clusters / DSMEM | not used | Two blocks share an expected deg²/n = 3e-4 common neighbours on G2, so there is nothing to share, and section 2 measured the hub tail at 2% of the drain, so there is nothing worth splitting. |
 | L2 residency control | not used | The 9.83 MB persisting window covers the 19,200 hottest nodes, which receive 29.2% of G2 gathers. But my kernels run at 5-11% of DRAM bandwidth, so saving traffic cannot make them faster. |
@@ -294,7 +295,68 @@ The remaining barrier time belongs to warps with other work queued behind them, 
 The bitwise requirement held everywhere I checked: kernel 3 is `torch.equal` to kernel 2 on G1 (fp32 and fp64), G2, G3, and the off-benchmark shapes.
 The runtime-d fallback at d=20 matches the reference at 2e-15.
 
-## 8. Roofline analysis of the shipped kernels
+## 8. Kernel 4: a warp-specialized forward, designed against the kernel 3 profile
+
+This kernel is a design, not an implementation.
+It exists because the kernel 3 profile still names a clear limiter, and the design writes down what I would build to remove it.
+
+### The bottleneck, and how to reproduce the diagnosis
+
+Kernel 3 is bound by instruction issue, not by memory.
+The Details page of `reps/k3_2_fwd_g2_ncu_1.ncu-rep` in `ncu-ui` gives the whole diagnosis.
+Compute (SM) throughput is 71.1% against Memory at 35.2%, achieved occupancy is 96.2% of the theoretical 100%, FP32 runs at 3% of peak, and the busiest pipeline is ALU at 41.2%.
+Occupancy is exhausted and the busiest pipeline is integer arithmetic, so the only lever left is issuing fewer instructions per edge.
+
+The same page carries ncu's own findings, each naming a cause and estimating its cost.
+
+| ncu finding on the Details page | measured value | cause in kernel 3 |
+|---|---|---|
+| barrier stalls, est. speedup 41.8% | 8.7 of the 20.7 cycles between issued instructions are spent at block barriers | five stages per edge, each ending in `__syncthreads` |
+| thread divergence, est. speedup 26.4% | 21.2 of 32 threads active per warp | the theta, Q and B stages run on 6, 8 and 16 of the 128 threads |
+| uncoalesced global loads, est. speedup 8.2% | 24.5 of 32 bytes per fetched sector are used | each thread computes its own gather address and loads 4 bytes |
+
+The estimates overlap and cannot be added; I read them as a ranking.
+The first two share one root cause: per-edge work is split into stages too small to fill the block.
+
+### Design
+
+Two changes to the kernel 3 walk. The node-major mapping, the fixed edge order, and the one-writer rule stay, so determinism is preserved and the output should stay bitwise equal to kernel 3.
+
+The first change batches the small stages.
+Instead of five stages per edge, the block builds theta, Q and B for 16 edges at once, 8 threads per edge.
+All 128 consumer threads are busy, and one barrier per batch replaces five per edge.
+That is the fix for both the divergence finding and the barrier finding.
+
+The second change moves the gather to a producer warp using TMA.
+A 2D tensor map over Z makes each neighbour block a tile at runtime coordinate `(col[e], 0)`, so one `cp.async.bulk.tensor.2d` per edge replaces the per-thread address arithmetic that makes ALU the busiest pipeline.
+The producer keeps 4 edges in flight in a shared-memory ring, synchronised with the consumers through one mbarrier per slot.
+
+| level | mapping |
+|---|---|
+| grid | one block per node, walking its sorted edge segment, unchanged from kernel 3 |
+| block | 160 threads: 4 consumer warps plus 1 producer warp, and a 4-slot ring of neighbour blocks in shared memory |
+| producer warp | one lane issues the TMA copy of edge e+4's `z_u` and `PR_u` into slot e mod 4, then arms that slot's mbarrier |
+| consumer warp w | in the batched stage, its lanes take 4 of the 16 edges; in the message stage it owns row w of the accumulator |
+| thread (lane j of warp w) | holds accumulator element (w, j) in a register across the whole segment, adds 4 FMAs per edge into it, and writes that one output element at the end |
+
+### Estimation
+
+DRAM traffic does not change, because the design loads and stores exactly what kernel 3 does.
+I predict the measured 9.89 GB per step on G2, minus whatever spill traffic disappears when the accumulator moves to registers.
+
+The instruction count is the target, and each saving below maps to one opcode class in the kernel 3 histogram.
+Batching the small stages recovers the ~180 instructions per edge issued to idle lanes, and dropping the per-edge barriers saves the ~113 of BAR, BSSY and BSYNC.
+The TMA gather removes most of the ~120 of loads plus address arithmetic, and register accumulation removes ~50 of shared-memory round trips.
+That puts the target near 300-400 instructions per edge against kernel 3's 971, so 2.5-3x, roughly 8 ms per step and 70-80 ms for the G2 forward.
+
+At 8 ms per step the kernel would move 9.9 GB at 1.2 TB/s, 37% of peak DRAM bandwidth.
+So this design is likely the last instruction-bound step: the next one would run into the memory roof that every kernel so far has sat far below.
+
+Two risks are known in advance.
+The lane-per-feature-column mapping assumes f = 32, so the off-benchmark shapes need a second mapping, in the same way kernel 3 templates on d.
+And the producer-consumer ring adds the one kind of synchronisation this codebase has none of, so the bitwise-equality check against kernel 3 is the gate the first working version has to pass.
+
+## 9. Roofline analysis of the shipped kernels
 
 The table gives, for every kernel I ship, the arithmetic intensity it achieves, its side of the 20 flop/B ridge point, and where the profiler says it actually sits.
 Intensities are measured flops over measured DRAM bytes; the G1 flop count is the G2 measurement scaled by edge count.
@@ -329,9 +391,9 @@ ncu timings are replay timings; all times quoted as results come from `bench.py`
 |---|---|
 | `reps/naive_g2_t1.nsys-rep` | reference stage breakdown on G2 (section 4) |
 | `reps/k1_g2_t8.nsys-rep` | kernel 1 timed path, 56.3 ms/step (section 5) |
-| `reps/k2_fwd_g2_ncu.ncu-rep` | forward step kernel on G2, all forward counters (sections 5-8) |
+| `reps/k2_fwd_g2_ncu.ncu-rep` | forward step kernel on G2, all forward counters (sections 5-7, 9) |
 | `reps/k2_bwd_g1_ncu.ncu-rep`, `..._ncu2` | backward on G1 before/after the register fix (section 6) |
-| `reps/k2_bwd_g2_ncu.ncu-rep`, `reps/k2_g2_bwd.nsys-rep` | backward on G2, counters and step times (sections 6, 8) |
-| `reps/k3_1_fwd_g2_ncu.ncu-rep`, `reps/k3_2_fwd_g2_ncu.ncu-rep` | kernel 3 after each change on G2 (sections 7, 8) |
-| `reps/k3_2_fwd_g1_ncu.ncu-rep`, `reps/k3_g2_fwd.nsys-rep` | kernel 3 on G1; G2 step time (sections 7, 8) |
-| `reps/k3_2_fwd_g1_ncu_1.ncu-rep`, `reps/k3_2_fwd_g2_ncu_1.ncu-rep` | the same kernel 3 forward step recaptured with `--set full` and `-lineinfo`, for the source and SASS views (section 1) |
+| `reps/k2_bwd_g2_ncu.ncu-rep`, `reps/k2_g2_bwd.nsys-rep` | backward on G2, counters and step times (sections 6, 9) |
+| `reps/k3_1_fwd_g2_ncu.ncu-rep`, `reps/k3_2_fwd_g2_ncu.ncu-rep` | kernel 3 after each change on G2 (sections 7, 9) |
+| `reps/k3_2_fwd_g1_ncu.ncu-rep`, `reps/k3_g2_fwd.nsys-rep` | kernel 3 on G1; G2 step time (sections 7, 9) |
+| `reps/k3_2_fwd_g1_ncu_1.ncu-rep`, `reps/k3_2_fwd_g2_ncu_1.ncu-rep` | the same kernel 3 forward step recaptured with `--set full` and `-lineinfo`: the source and SASS views, and the Details-page findings behind the kernel 4 design (sections 1, 8) |

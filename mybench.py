@@ -5,14 +5,31 @@ iterations before cudaProfilerStart, so a capture range of cudaProfilerApi
 (nsys) or --profile-from-start off (ncu) sees only steady state. Each profiled
 iteration is wrapped in an NVTX range: fwd for the forward call, and with
 --backward also bwd around autograd.grad.
-See the profile commands section of experiments.md.
+See the profiling commands in README.md, section 1.
 """
 
 import argparse
 import importlib
+
 import torch
+from torch.utils import cpp_extension
 
 import reference as ref
+
+# This driver is only ever run under a profiler, so every kernel it builds is
+# compiled with -lineinfo, which lets ncu attribute counters to cuda c++ source
+# lines instead of sass alone. The flag emits a line table and changes no code
+# generation, so the profiled build behaves like the shipped one. bench.py is
+# unaffected; it imports the kernels without going through this module.
+_load_inline = cpp_extension.load_inline
+
+
+def load_inline(*args, **kwargs):
+    flags = kwargs.get('extra_cuda_cflags', []) + ['-lineinfo']
+    return _load_inline(*args, **{**kwargs, 'extra_cuda_cflags': flags})
+
+
+cpp_extension.load_inline = load_inline
 
 GRAPHS = {
     'G1': dict(n=200_000, avg_deg=12),

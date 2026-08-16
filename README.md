@@ -33,6 +33,30 @@ python bench.py --impl mykernel_2_simple_fusing_with_backward --graph G1|G2|G3 [
 python bench.py --impl mykernel_3_unrolled_forward --graph G1|G2|G3
 ```
 
+### Profiling kernel 3
+
+Every profile in this report was captured through `mybench.py` rather than `bench.py`.
+It runs the same layer but prints nothing, wraps each iteration in NVTX ranges, and calls `cudaProfilerStart` only after two warmup iterations, so a capture sees steady state instead of first-call overhead.
+It also compiles the kernels with `-lineinfo`, which is what lets ncu attribute its counters to CUDA C++ source lines rather than SASS alone.
+
+```bash
+export PATH="$HOME/venv/bin:$PATH"   # ninja, needed to JIT-compile the kernel
+
+ncu --profile-from-start off -k sheaf_step_kernel --launch-count 1 \
+    --set full --import-source yes -f -o reps/k3_2_fwd_g1_ncu_1 \
+    python mybench.py --impl mykernel_3_unrolled_forward --graph G1
+
+ncu --profile-from-start off -k sheaf_step_kernel --launch-count 1 \
+    --set full --import-source yes -f -o reps/k3_2_fwd_g2_ncu_1 \
+    python mybench.py --impl mykernel_3_unrolled_forward --graph G2
+
+ncu-ui reps/k3_2_fwd_g2_ncu_1.ncu-rep
+```
+
+`--profile-from-start off` respects the driver's warmup, and `--launch-count 1` profiles a single diffusion step out of the eight, which is enough because the steps are identical.
+`--set full` is what pulls in the source-counter section that fills the per-line instruction, sampling, and memory columns, and `--import-source yes` embeds the source in the report so those columns stay readable if the extension cache is cleared.
+In `ncu-ui`, open the Source page and choose Source, SASS, or Source and SASS from the view dropdown.
+The file shown is the `cuda.cu` that `load_inline` generates, which is `mykernel_3_unrolled_forward.cuh` verbatim after three `#include` lines, so line N of the `.cuh` appears as line N+3.
 
 I decided to use **CUDA** to build the kernels. The unit of work here is one edge visit: a few 4x4 matrices built and consumed in shared memory, with different warps doing different jobs.
 These tiles are far below the block sizes Triton compiles well.
@@ -310,3 +334,4 @@ ncu timings are replay timings; all times quoted as results come from `bench.py`
 | `reps/k2_bwd_g2_ncu.ncu-rep`, `reps/k2_g2_bwd.nsys-rep` | backward on G2, counters and step times (sections 6, 8) |
 | `reps/k3_1_fwd_g2_ncu.ncu-rep`, `reps/k3_2_fwd_g2_ncu.ncu-rep` | kernel 3 after each change on G2 (sections 7, 8) |
 | `reps/k3_2_fwd_g1_ncu.ncu-rep`, `reps/k3_g2_fwd.nsys-rep` | kernel 3 on G1; G2 step time (sections 7, 8) |
+| `reps/k3_2_fwd_g1_ncu_1.ncu-rep`, `reps/k3_2_fwd_g2_ncu_1.ncu-rep` | the same kernel 3 forward step recaptured with `--set full` and `-lineinfo`, for the source and SASS views (section 1) |

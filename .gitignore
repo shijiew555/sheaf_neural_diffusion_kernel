@@ -1,8 +1,7 @@
 CLAUDE.md
 __pycache__/
 
-*.nsys-rep
-*.ncu-rep
+
 
 
 neural-sheaf-diffusion/
